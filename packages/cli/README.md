@@ -26,6 +26,7 @@ Arguments:
 Options:
   -d, --direction <dir>  Graph direction: TD (top-down) or LR (left-right) (default: "TD")
   -n, --name <name>      Override the workflow name
+  --tsconfig <path>      tsconfig.json used to resolve TypeScript imports (defaults to the nearest one)
   --json                 Output the raw workflow graph as JSON
   -o, --open             Open the diagram in your browser
   -V, --version          Output the version number

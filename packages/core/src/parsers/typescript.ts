@@ -3,12 +3,12 @@
  *
  * Uses ts-morph to find durable primitives and build a WorkflowGraph.
  * Follows function references: if the handler calls a helper function
- * that accepts a DurableContext and contains durable calls, those calls
- * are inlined at the call site in the graph.
+ * that receives the DurableContext and contains durable calls, those calls
+ * are inlined at the call site in the graph. Helpers are followed across
+ * imports, re-exports, and tsconfig `paths` aliases.
  */
 
 import {
-  Project,
   SyntaxKind,
   type CallExpression,
   Node,
@@ -20,7 +20,6 @@ import {
   type WhileStatement,
   type DoStatement,
   type SourceFile,
-  type FunctionDeclaration,
   type ArrowFunction,
   type FunctionExpression,
 } from 'ts-morph'
@@ -28,6 +27,7 @@ import type { WorkflowNode, WorkflowBranch, WorkflowGraph } from '../graph.js'
 import { buildEdges, loopLabel } from '../graph.js'
 import type { Parser, ParseOptions } from '../parser.js'
 import { detectTypeScriptOtel } from '../otel.js'
+import { createProject, isFunctionLike, MAX_INLINE_DEPTH, Resolver, type FunctionLike } from './typescript-resolve.js'
 
 // ---------------------------------------------------------------------------
 // ID generation (reset per parse call)
@@ -43,14 +43,23 @@ function resetIds(): void {
   nodeCounter = 0
 }
 
+/** Cross-file resolver for the file being parsed (set per parse call). */
+let resolver: Resolver | undefined
+
 // ---------------------------------------------------------------------------
 // AST helpers
 // ---------------------------------------------------------------------------
 
-/** Extract a string label from a call argument. Handles string literals, template literals, property access, identifiers, and function calls. */
+/**
+ * Extract a string label from a call argument. Resolves constants, enums,
+ * const objects, and helper parameters to their static value, then falls back
+ * to the source text of property access, identifiers, and function calls.
+ */
 function getStringArg(call: CallExpression, index: number): string | undefined {
   const arg = call.getArguments()[index]
   if (!arg) return undefined
+  const resolved = resolver?.resolveText(arg, '?')
+  if (resolved !== undefined) return resolved
   const kind = arg.getKind()
   if (kind === SyntaxKind.StringLiteral) {
     return arg.getText().replace(/^['"]|['"]$/g, '')
@@ -175,7 +184,7 @@ function getMaxConcurrency(call: CallExpression): number | undefined {
 
 /** Get 1-based source line number for an AST node. */
 function lineOf(node: Node): number {
-  return node.getStartLineNumber()
+  return resolver ? resolver.lineOf(node) : node.getStartLineNumber()
 }
 
 /** Mark all descendant call expressions as consumed. */
@@ -254,54 +263,67 @@ function describeLoop(loop: LoopStatement): { header: string; iterations?: numbe
 // Function-reference resolution
 // ---------------------------------------------------------------------------
 
-type FunctionLike = FunctionDeclaration | ArrowFunction | FunctionExpression
-
-/**
- * Build a map of function name → function body for all functions in the
- * source file that accept a DurableContext parameter.
- *
- * This enables following calls like `closeTicket(context, ...)` where
- * `closeTicket` is defined in the same file and uses context.parallel() etc.
- */
-function buildDurableFunctionMap(sourceFile: SourceFile): Map<string, { body: Block; contextParam: string }> {
-  const map = new Map<string, { body: Block; contextParam: string }>()
-
-  // Named function declarations
-  for (const fn of sourceFile.getFunctions()) {
-    const entry = extractDurableFunction(fn)
-    if (entry) {
-      const name = fn.getName()
-      if (name) map.set(name, entry)
-    }
-  }
-
-  // Variable declarations: const foo = async (...) => { ... }
-  for (const varDecl of sourceFile.getVariableDeclarations()) {
-    const init = varDecl.getInitializer()
-    if (!init) continue
-    const fn = init.getKind() === SyntaxKind.ArrowFunction
-      ? init as ArrowFunction
-      : init.getKind() === SyntaxKind.FunctionExpression
-        ? init as FunctionExpression
-        : undefined
-    if (!fn) continue
-    const entry = extractDurableFunction(fn)
-    if (entry) map.set(varDecl.getName(), entry)
-  }
-
-  return map
+/** Statements of a function body; an expression body is one statement. */
+function bodyStatements(fn: FunctionLike): Node[] {
+  const body = fn.getBody()
+  if (!body) return []
+  return Node.isBlock(body) ? body.getStatements() : [body]
 }
 
-/** Check if a function-like node has a DurableContext parameter and a body. */
-function extractDurableFunction(fn: FunctionLike): { body: Block; contextParam: string } | undefined {
-  const params = fn.getParameters()
-  for (const param of params) {
-    const typeText = param.getTypeNode()?.getText() ?? ''
-    if (typeText.includes('DurableContext')) {
-      const body = fn.getBody()
-      if (body && body.getKind() === SyntaxKind.Block) {
-        return { body: body as Block, contextParam: param.getName() }
+/** Properties of an object-literal argument whose value is a context name, e.g. `context` in `{ context: ctx }`. */
+function contextPropertiesOf(arg: Node | undefined, contextNames: Set<string>): string[] {
+  if (!arg || !Node.isObjectLiteralExpression(arg)) return []
+  const names: string[] = []
+  for (const property of arg.getProperties()) {
+    if (Node.isShorthandPropertyAssignment(property)) {
+      if (contextNames.has(property.getName())) names.push(property.getName())
+    } else if (Node.isPropertyAssignment(property)) {
+      const value = property.getInitializer()?.getText()
+      if (value && contextNames.has(value)) names.push(property.getName())
+    }
+  }
+  return names
+}
+
+/**
+ * Names that refer to the DurableContext inside a helper: parameters typed
+ * `DurableContext`, parameters the call site passes a context to, and
+ * destructured or dotted properties that carry one.
+ */
+function helperContextNames(fn: FunctionLike, call: CallExpression, contextNames: Set<string>): Set<string> {
+  const names = new Set<string>()
+  const args = call.getArguments()
+  fn.getParameters().forEach((param, index) => {
+    const arg = args[index]
+    const nameNode = param.getNameNode()
+    const typeNode = param.getTypeNode()
+    if (Node.isIdentifier(nameNode)) {
+      if ((typeNode?.getText() ?? '').includes('DurableContext') || (arg && contextNames.has(arg.getText()))) {
+        names.add(nameNode.getText())
       }
+      for (const property of contextPropertiesOf(arg, contextNames)) names.add(`${nameNode.getText()}.${property}`)
+      return
+    }
+    if (!Node.isObjectBindingPattern(nameNode)) return
+    const carried = new Set(contextPropertiesOf(arg, contextNames))
+    for (const element of nameNode.getElements()) {
+      const property = element.getPropertyNameNode()?.getText() ?? element.getName()
+      const memberType = typeNode && Node.isTypeLiteral(typeNode)
+        ? typeNode.getProperty(property)?.getTypeNode()?.getText() ?? ''
+        : ''
+      if (carried.has(property) || memberType.includes('DurableContext')) names.add(element.getName())
+    }
+  })
+  return names
+}
+
+/** Resolve a function passed as a call argument (inline or by reference), searching from the last argument. */
+function resolveFunctionArg(call: CallExpression): FunctionLike | undefined {
+  for (const arg of [...call.getArguments()].reverse()) {
+    if (isFunctionLike(arg)) return arg
+    if (Node.isIdentifier(arg) || Node.isPropertyAccessExpression(arg)) {
+      const fn = resolver?.resolveFunction(arg)
+      if (fn) return fn
     }
   }
   return undefined
@@ -383,7 +405,6 @@ function resolveMicrovmHandler(call: CallExpression, microvm: MicrovmInfo): Func
 /** Extract the user-written operations inside a MicroVM session handler. */
 function extractMicrovmHandlerNodes(
   handler: FunctionLike,
-  durableFunctions: Map<string, { body: Block; contextParam: string }>,
   sourceFile: SourceFile,
   microvm: MicrovmInfo,
 ): WorkflowNode[] {
@@ -401,7 +422,6 @@ function extractMicrovmHandlerNodes(
   return extractFromBlock(
     (body as Block).getStatements(),
     contextNames,
-    durableFunctions,
     new Set(),
     sourceFile,
     microvm,
@@ -457,17 +477,13 @@ function resolveRegistryKeys(mapArg: Node, sourceFile: SourceFile): string[] {
 /** Parse operations inside a child-context or with-retry function body. */
 function extractNestedFunctionNodes(
   call: CallExpression,
-  durableFunctions: Map<string, { body: Block; contextParam: string }>,
   sourceFile: SourceFile,
   microvm: MicrovmInfo,
   microvmHandles: Set<string>,
 ): WorkflowNode[] {
-  const fnArg = [...call.getArguments()].reverse().find((arg) =>
-    arg.getKind() === SyntaxKind.ArrowFunction || arg.getKind() === SyntaxKind.FunctionExpression
-  )
-  if (!fnArg) return []
+  const fn = resolveFunctionArg(call)
+  if (!fn) return []
 
-  const fn = fnArg as ArrowFunction | FunctionExpression
   const body = fn.getBody()
   if (!body || body.getKind() !== SyntaxKind.Block) return []
 
@@ -485,7 +501,6 @@ function extractNestedFunctionNodes(
   return extractFromBlock(
     (body as Block).getStatements(),
     childContextNames,
-    durableFunctions,
     new Set(),
     sourceFile,
     microvm,
@@ -500,7 +515,6 @@ function extractNestedFunctionNodes(
 function extractParallelBranches(
   call: CallExpression,
   contextNames: Set<string>,
-  durableFunctions: Map<string, { body: Block; contextParam: string }>,
   sourceFile: SourceFile,
   microvm: MicrovmInfo,
   microvmHandles: Set<string>,
@@ -523,7 +537,7 @@ function extractParallelBranches(
       // Try to resolve the registry object that the .map() iterates over.
       // Pattern: REGISTRY[item.key] inside the .map() callback, where
       // REGISTRY is a module-scope object with known keys.
-      const registryKeys = resolveRegistryKeys(secondArg, sourceFile)
+      const registryKeys = resolveRegistryKeys(secondArg, secondArg.getSourceFile())
 
       if (registryKeys.length > 0) {
         // We know all possible branches — enumerate them
@@ -639,27 +653,28 @@ function extractParallelBranches(
   if (branches.length === 0) {
     // A map callback often carries the work directly, including a `microvm`
     // call. Parse it as one dynamic branch when no other branch shape matched.
-    const fnArg = call.getArguments().find((arg) =>
-      arg.getKind() === SyntaxKind.ArrowFunction || arg.getKind() === SyntaxKind.FunctionExpression
-    )
-    if (fnArg) {
-      const fn = fnArg as FunctionLike
+    const fn = resolveFunctionArg(call)
+    if (fn) {
       const body = fn.getBody()
       if (body) {
-        const statements = body.getKind() === SyntaxKind.Block ? (body as Block).getStatements() : [body]
+        const statements = bodyStatements(fn)
         const childContextNames = new Set(contextNames)
         const params = fn.getParameters()
+        let typed = false
         for (const param of params) {
           const typeText = param.getTypeNode()?.getText() ?? ''
-          if (typeText.includes('DurableContext')) childContextNames.add(param.getName())
+          if (typeText.includes('DurableContext')) {
+            childContextNames.add(param.getName())
+            typed = true
+          }
         }
-        if (childContextNames.size === 0 && params.length > 0) {
+        // The SDK passes the child context as the callback's first argument
+        if (!typed && params.length > 0) {
           childContextNames.add(params[0].getName())
         }
         const nodes = extractFromBlock(
           statements,
           childContextNames,
-          durableFunctions,
           new Set(),
           sourceFile,
           microvm,
@@ -688,8 +703,7 @@ function extractParallelBranches(
  *
  * @param statements - AST statements to scan
  * @param contextNames - parameter names that refer to the DurableContext
- * @param durableFunctions - map of helper function names → bodies
- * @param visited - prevents infinite recursion for recursive helpers
+ * @param visited - helpers being inlined, to stop recursion
  * @param sourceFile - the source file (for resolving registry objects)
  * @param microvm - imported MicroVM operations and named handlers
  * @param microvmHandles - MicroVM session handle names in scope
@@ -697,8 +711,7 @@ function extractParallelBranches(
 function extractFromBlock(
   statements: Node[],
   contextNames: Set<string>,
-  durableFunctions: Map<string, { body: Block; contextParam: string }>,
-  visited: Set<string>,
+  visited: Set<Node>,
   sourceFile: SourceFile,
   microvm: MicrovmInfo,
   microvmHandles: Set<string>,
@@ -706,6 +719,17 @@ function extractFromBlock(
   const nodes: WorkflowNode[] = []
 
   for (const stmt of statements) {
+    // Walk the blocks of try/catch/finally and bare blocks as statements
+    if (Node.isTryStatement(stmt) || Node.isBlock(stmt)) {
+      const blocks = Node.isTryStatement(stmt)
+        ? [stmt.getTryBlock(), stmt.getCatchClause()?.getBlock(), stmt.getFinallyBlock()]
+        : [stmt]
+      for (const block of blocks) {
+        if (block) nodes.push(...extractFromBlock(block.getStatements(), contextNames, visited, sourceFile, microvm, microvmHandles))
+      }
+      continue
+    }
+
     // Check for if-statements that wrap durable calls
     if (stmt.getKind() === SyntaxKind.IfStatement) {
       const ifStmt = stmt as IfStatement
@@ -715,7 +739,6 @@ function extractFromBlock(
       const thenNodes = extractFromBlock(
         getChildStatements(thenBlock),
         contextNames,
-        durableFunctions,
         visited,
         sourceFile,
         microvm,
@@ -750,7 +773,6 @@ function extractFromBlock(
       const bodyNodes = extractFromBlock(
         getChildStatements(loop.getStatement()),
         contextNames,
-        durableFunctions,
         visited,
         sourceFile,
         microvm,
@@ -760,7 +782,7 @@ function extractFromBlock(
       if (bodyNodes.length > 0) {
         // A durable call in the iterable (for await ... of await ctx.step(...)) runs once, before the loop
         if (iterable) {
-          nodes.push(...extractFromBlock([iterable], contextNames, durableFunctions, visited, sourceFile, microvm, microvmHandles))
+          nodes.push(...extractFromBlock([iterable], contextNames, visited, sourceFile, microvm, microvmHandles))
         }
         nodes.push({
           id: nextId('loop'),
@@ -804,7 +826,7 @@ function extractFromBlock(
       } else if (isDurableCall(call, 'parallel', contextNames)) {
         markDescendants(call, consumed)
         const name = getStringArg(call, 0)
-        const branches = extractParallelBranches(call, contextNames, durableFunctions, sourceFile, microvm, microvmHandles)
+        const branches = extractParallelBranches(call, contextNames, sourceFile, microvm, microvmHandles)
         nodes.push({
           id: nextId('parallel'),
           kind: 'parallel',
@@ -868,12 +890,12 @@ function extractFromBlock(
           nestingType: getNestingType(call),
           subType: getConfigProp(call, 'subType'),
           sourceLine: lineOf(call),
-          children: extractNestedFunctionNodes(call, durableFunctions, sourceFile, microvm, microvmHandles),
+          children: extractNestedFunctionNodes(call, sourceFile, microvm, microvmHandles),
         })
       } else if (isDurableCall(call, 'map', contextNames)) {
         markDescendants(call, consumed)
         const name = getStringArg(call, 0)
-        const branches = extractParallelBranches(call, contextNames, durableFunctions, sourceFile, microvm, microvmHandles)
+        const branches = extractParallelBranches(call, contextNames, sourceFile, microvm, microvmHandles)
         nodes.push({
           id: nextId('map'),
           kind: 'map',
@@ -924,7 +946,7 @@ function extractFromBlock(
           retryStrategy: getRetryStrategy(call),
           nestingType: getNestingType(call),
           sourceLine: lineOf(call),
-          children: extractNestedFunctionNodes(call, durableFunctions, sourceFile, microvm, microvmHandles),
+          children: extractNestedFunctionNodes(call, sourceFile, microvm, microvmHandles),
         })
       } else if (isMicrovmFunctionCall(call, microvm.microvmNames)) {
         markDescendants(call, consumed)
@@ -940,7 +962,7 @@ function extractFromBlock(
         markDescendants(call, consumed)
         const handler = resolveMicrovmHandler(call, microvm)
         const children = handler
-          ? extractMicrovmHandlerNodes(handler, durableFunctions, sourceFile, microvm)
+          ? extractMicrovmHandlerNodes(handler, sourceFile, microvm)
           : []
         nodes.push({
           id: nextId('microvm'),
@@ -963,29 +985,23 @@ function extractFromBlock(
         })
       } else {
         // --- Function-reference following ---
-        // Check if this is a call to a helper function that uses DurableContext.
-        const calledName = resolveCalledFunctionName(call)
-        if (calledName && durableFunctions.has(calledName) && !visited.has(calledName)) {
-          markDescendants(call, consumed)
-          const entry = durableFunctions.get(calledName)!
-          visited.add(calledName)
-
-          // The helper's context parameter name becomes a valid context name
-          const childContextNames = new Set(contextNames)
-          childContextNames.add(entry.contextParam)
-
-          const inlinedNodes = extractFromBlock(
-            entry.body.getStatements(),
-            childContextNames,
-            durableFunctions,
+        // Inline a helper (same file or imported) that receives the DurableContext.
+        const target = resolveInlineTarget(call, contextNames, visited)
+        if (target) {
+          visited.add(target.fn)
+          const inlinedNodes = resolver!.withBindings(target.fn, call, () => extractFromBlock(
+            bodyStatements(target.fn),
+            new Set([...contextNames, ...target.contextNames]),
             visited,
             sourceFile,
             microvm,
             microvmHandles,
-          )
-          nodes.push(...inlinedNodes)
-
-          visited.delete(calledName)
+          ))
+          visited.delete(target.fn)
+          if (inlinedNodes.length > 0) {
+            markDescendants(call, consumed)
+            nodes.push(...inlinedNodes)
+          }
         }
       }
     }
@@ -994,15 +1010,19 @@ function extractFromBlock(
   return nodes
 }
 
-/** Resolve the function name from a simple call expression (e.g. `closeTicket(...)` → "closeTicket"). */
-function resolveCalledFunctionName(call: CallExpression): string | undefined {
+/** Resolve a call to a helper that receives the DurableContext and is not already being inlined. */
+function resolveInlineTarget(
+  call: CallExpression,
+  contextNames: Set<string>,
+  visited: Set<Node>,
+): { fn: FunctionLike; contextNames: Set<string> } | undefined {
+  if (!resolver || resolver.depth >= MAX_INLINE_DEPTH) return undefined
   const expr = call.getExpression()
-  // Simple identifier: closeTicket(...)
-  if (expr.getKind() === SyntaxKind.Identifier) {
-    return expr.getText()
-  }
-  // Could add: this.method(), imported.function(), etc.
-  return undefined
+  if (!Node.isIdentifier(expr) && !Node.isPropertyAccessExpression(expr)) return undefined
+  const fn = resolver.resolveFunction(expr)
+  if (!fn || visited.has(fn) || !fn.getBody()) return undefined
+  const names = helperContextNames(fn, call, contextNames)
+  return names.size > 0 ? { fn, contextNames: names } : undefined
 }
 
 // ---------------------------------------------------------------------------
@@ -1015,99 +1035,90 @@ export class TypeScriptParser implements Parser {
   parseFile(filePath: string, options?: ParseOptions): WorkflowGraph {
     resetIds()
 
-    const project = new Project({
-      compilerOptions: { allowJs: true },
-      skipAddingFilesFromTsConfig: true,
-    })
-
+    const project = createProject(filePath, options?.tsconfig)
     const sourceFile = project.addSourceFileAtPath(filePath)
     const fileName = sourceFile.getBaseNameWithoutExtension()
     const name = options?.name ?? fileName
+    resolver = new Resolver(project, sourceFile)
 
-    // Build map of helper functions that accept DurableContext
-    const durableFunctions = buildDurableFunctionMap(sourceFile)
-    const microvm = collectMicrovmInfo(sourceFile)
-
-    // Find withDurableExecution() calls
-    const durableCalls = sourceFile.getDescendantsOfKind(SyntaxKind.CallExpression)
-      .filter((call) => call.getExpression().getText() === 'withDurableExecution')
-
-    if (durableCalls.length === 0) {
-      throw new Error(`No withDurableExecution() call found in ${filePath}`)
+    try {
+      return buildGraph(sourceFile, filePath, name)
+    } finally {
+      resolver = undefined
     }
-
-    const durableCall = durableCalls[0]
-    const handlerArg = durableCall.getArguments()[0]
-    if (!handlerArg) {
-      throw new Error('withDurableExecution() has no handler argument')
-    }
-
-    let handler = handlerArg
-    if (Node.isIdentifier(handlerArg)) {
-      const declarations = handlerArg.getSymbol()?.getDeclarations() ?? []
-      const declaration = declarations.find((d) => Node.isVariableDeclaration(d) || Node.isFunctionDeclaration(d))
-      if (declaration) {
-        if (Node.isVariableDeclaration(declaration)) {
-          const initializer = declaration.getInitializer()
-          if (initializer) handler = initializer
-        } else {
-          handler = declaration
-        }
-      }
-    }
-
-    const body = handler.getFirstDescendantByKind(SyntaxKind.Block)
-    if (!body) {
-      throw new Error('Handler function has no body')
-    }
-
-    // Determine the context parameter name from the handler signature
-    const contextNames = new Set<string>()
-    const handlerFn = handler.asKind(SyntaxKind.ArrowFunction)
-      ?? handler.asKind(SyntaxKind.FunctionExpression)
-      ?? handler.asKind(SyntaxKind.FunctionDeclaration)
-    for (const param of handlerFn?.getParameters() ?? []) {
-      const typeText = param.getTypeNode()?.getText() ?? ''
-      if (typeText.includes('DurableContext')) {
-        contextNames.add(param.getName())
-      }
-    }
-    // Fallback: assume common names if no typed parameter found
-    if (contextNames.size === 0) {
-      contextNames.add('context')
-      contextNames.add('ctx')
-    }
-
-    const workflowNodes = extractFromBlock(
-      body.getStatements(),
-      contextNames,
-      durableFunctions,
-      new Set(),
-      sourceFile,
-      microvm,
-      new Set(),
-    )
-
-    const startNode: WorkflowNode = {
-      id: 'node_start',
-      kind: 'start',
-      label: 'Start',
-      sourceLine: handlerArg.getStartLineNumber(),
-    }
-    const statements = body.getStatements()
-    const endNode: WorkflowNode = {
-      id: 'node_end',
-      kind: 'end',
-      label: 'End',
-      // Land on the last statement, not the handler's closing brace.
-      sourceLine: statements.length > 0
-        ? statements[statements.length - 1].getEndLineNumber()
-        : body.getStartLineNumber(),
-    }
-    const allNodes = [startNode, ...workflowNodes, endNode]
-    const edges = buildEdges(allNodes)
-    const otel = detectTypeScriptOtel(sourceFile.getFullText(), filePath)
-
-    return { name, nodes: allNodes, edges, ...(otel ? { otel } : {}) }
   }
+}
+
+/** Build the workflow graph for the first withDurableExecution() handler in a file. */
+function buildGraph(sourceFile: SourceFile, filePath: string, name: string): WorkflowGraph {
+  const microvm = collectMicrovmInfo(sourceFile)
+
+  // Find withDurableExecution() calls
+  const durableCalls = sourceFile.getDescendantsOfKind(SyntaxKind.CallExpression)
+    .filter((call) => call.getExpression().getText() === 'withDurableExecution')
+
+  if (durableCalls.length === 0) {
+    throw new Error(`No withDurableExecution() call found in ${filePath}`)
+  }
+
+  const durableCall = durableCalls[0]
+  const handlerArg = durableCall.getArguments()[0]
+  if (!handlerArg) {
+    throw new Error('withDurableExecution() has no handler argument')
+  }
+
+  // The handler may be inline, a named function, imported, or wrapped (e.g. `middleware(handler)`).
+  const handlerFn = isFunctionLike(handlerArg) ? handlerArg : resolver!.resolveFunction(handlerArg)
+  const body = handlerFn?.getBody()
+  if (!handlerFn || !body) {
+    throw new Error('Handler function has no body')
+  }
+  const statements = bodyStatements(handlerFn)
+
+  // Determine the context parameter name from the handler signature
+  const contextNames = new Set<string>()
+  const params = handlerFn.getParameters()
+  for (const param of params) {
+    const typeText = param.getTypeNode()?.getText() ?? ''
+    if (typeText.includes('DurableContext')) {
+      contextNames.add(param.getName())
+    }
+  }
+  // Fallback: the SDK passes the context second, plus common names
+  if (contextNames.size === 0) {
+    const second = params[1]?.getNameNode()
+    if (second && Node.isIdentifier(second)) contextNames.add(second.getText())
+    contextNames.add('context')
+    contextNames.add('ctx')
+  }
+
+  const workflowNodes = extractFromBlock(
+    statements,
+    contextNames,
+    new Set(),
+    sourceFile,
+    microvm,
+    new Set(),
+  )
+
+  const startNode: WorkflowNode = {
+    id: 'node_start',
+    kind: 'start',
+    label: 'Start',
+    sourceLine: handlerArg.getStartLineNumber(),
+  }
+  const endNode: WorkflowNode = {
+    id: 'node_end',
+    kind: 'end',
+    label: 'End',
+    // Land on the last statement, not the handler's closing brace.
+    sourceLine: statements.length > 0
+      ? statements[statements.length - 1].getEndLineNumber()
+      : body.getStartLineNumber(),
+  }
+  const allNodes = [startNode, ...workflowNodes, endNode]
+  const edges = buildEdges(allNodes)
+  const otel = detectTypeScriptOtel(sourceFile.getFullText(), filePath)
+
+  return { name, nodes: allNodes, edges, ...(otel ? { otel } : {}) }
 }

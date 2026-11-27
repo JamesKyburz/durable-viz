@@ -187,6 +187,7 @@ Arguments:
 Options:
   -d, --direction <dir> Graph direction: TD (top-down) or LR (left-right) (default: "TD")
   -n, --name <name>     Override the workflow name
+  --tsconfig <path>     tsconfig.json used to resolve TypeScript imports (defaults to the nearest one)
   --json                Output the raw workflow graph as JSON
   -o, --open            Open the diagram in your browser
   -V, --version         Output the version number
@@ -304,7 +305,11 @@ Uses [ts-morph](https://github.com/dsherret/ts-morph) to parse the AST. Finds `w
 
 **Advanced features** (TypeScript only):
 
-- **Function-reference following.** If the handler calls a helper function that accepts `DurableContext`, the parser resolves it and inlines its durable calls at the call site.
+- **Function-reference following.** If the handler calls a helper function that receives the `DurableContext`, the parser resolves it and inlines its durable calls at the call site. A helper receives the context when a parameter is typed `DurableContext`, when the call passes a context to it, or when it destructures a context from an options object.
+- **Cross-file resolution.** Helpers are followed into the files they are imported from, through relative imports, `paths` aliases from the nearest `tsconfig.json` (or the one passed with `--tsconfig`), barrel files, `export *`, renamed re-exports, default exports, and namespace imports. Package imports and `.d.ts` files are not followed. Nodes from another file point to the call site in the handler file. Import cycles are inlined once, and inlining stops after 12 nested helpers.
+- **Wrapped handlers.** A handler wrapped in middleware, such as `withDurableExecution(withLogging(handler))`, resolves to the inner function. When the context parameter is untyped, the handler's second parameter is used.
+- **Callbacks passed to helpers.** A function passed as an argument and called inside the helper is inlined where the helper calls it.
+- **Name resolution.** Operation names resolve to their value from string constants, `as const` objects, enums, template literals, helper parameters, and functions that return a single expression. Parts of a name that are only known at run time show as `?`, for example `charge-?`.
 - **Registry key resolution.** For dynamic `context.parallel()` calls using `.map()` over a registry object (like a specialist map), the parser enumerates the registry keys to show all possible parallel branches.
 
 ### Python
@@ -418,7 +423,7 @@ Build Mode:  [canvas] → cyToWorkflowGraph() → WorkflowGraph → generateCode
 
 ## Limitations
 
-- **Same-file only.** Function-reference following resolves functions defined in the same file. Imported helpers from other files are not followed.
+- **Project files only.** Function-reference following does not enter installed packages or `.d.ts` files. Methods on classes and objects are not inlined.
 - **Static analysis.** The parser sees all possible paths, not a specific execution. Dynamic parallel branches (from `.map()`) show all registered targets, even if a given execution only uses a subset.
 - **Mermaid rendering.** Arrow routing for fan-in (multiple edges converging on one node) is controlled by Mermaid's layout engine. Complex workflows with many parallel branches may have overlapping edges.
 - **Loops show structure, not control flow.** `break`, `continue`, and `else` clauses are not drawn. Loop bodies written without braces, one-line bodies (`for x in y: step()`), and iteration through callbacks (`forEach`, `.map`, `for_each`, LINQ) are not detected as loops.

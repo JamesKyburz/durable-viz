@@ -11,6 +11,8 @@ import type { WorkflowGraph } from './graph.js'
 export interface ParseOptions {
   /** Override the workflow name (defaults to filename). */
   name?: string
+  /** tsconfig.json used to resolve imports (defaults to the nearest one above the file). TypeScript/JavaScript only. */
+  tsconfig?: string
 }
 
 export interface Parser {

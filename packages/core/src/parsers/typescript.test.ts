@@ -260,17 +260,17 @@ describe('TypeScriptParser', () => {
     assert.equal(retry.nestingType, 'FLAT')
   })
 
-  it('extracts step names from PropertyAccessExpression (obj.name)', () => {
+  it('resolves step names from PropertyAccessExpression (obj.name)', () => {
     const graph = parser.parseFile(resolve(fixturesDir, 'dynamic-names.ts'))
     const labels = graph.nodes.map((n) => n.label)
-    assert.ok(labels.includes('obj.name'), 'Should extract obj.name')
+    assert.ok(labels.includes('from-property'), 'Should resolve obj.name to its value')
   })
 
-  it('extracts step names from Identifier (variable)', () => {
+  it('resolves step names from Identifier (variable)', () => {
     const graph = parser.parseFile(resolve(fixturesDir, 'dynamic-names.ts'))
     const labels = graph.nodes.map((n) => n.label)
-    assert.ok(labels.includes('STEP_NAME'), 'Should extract STEP_NAME const')
-    assert.ok(labels.includes('varName'), 'Should extract varName variable')
+    assert.ok(labels.includes('from-const'), 'Should resolve the STEP_NAME const')
+    assert.ok(labels.includes('from-variable'), 'Should resolve the varName const')
   })
 
   it('extracts step names from TemplateExpression', () => {
@@ -279,10 +279,10 @@ describe('TypeScriptParser', () => {
     assert.ok(labels.includes('template-?'), 'Should extract template with ? placeholder')
   })
 
-  it('extracts step names from CallExpression (function ref)', () => {
+  it('resolves step names from CallExpression (function ref)', () => {
     const graph = parser.parseFile(resolve(fixturesDir, 'dynamic-names.ts'))
     const labels = graph.nodes.map((n) => n.label)
-    assert.ok(labels.includes('getStepName'), 'Should extract function name')
+    assert.ok(labels.includes('from-function'), 'Should resolve the returned value')
   })
 
   it('prevents duplicate nodes from try/catch inside if-block', () => {

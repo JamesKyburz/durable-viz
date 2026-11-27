@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Cross-file helper resolution for TypeScript/JavaScript.** Helpers that receive the `DurableContext` are followed into imported files through relative imports, `paths` aliases from the nearest `tsconfig.json`, barrel files, `export *`, renamed re-exports, default exports, and namespace imports. Nodes from another file point to the call site in the handler file. Import cycles are inlined once.
+- A `--tsconfig <path>` CLI option and `tsconfig` parse option to choose the tsconfig used for resolution.
+- Handlers wrapped in middleware, such as `withDurableExecution(withLogging(handler))`, resolve to the inner function, including expression-bodied arrows. An untyped handler uses its second parameter as the context.
+- Helpers that receive the context without a `DurableContext` type are inlined when the call passes a context to them, including through an options object (`{ ctx }`, `opts.ctx`).
+- A function passed into a helper and called there is inlined at that point.
+- Operation names resolve to their value from constants, `as const` objects, enums, helper parameters, destructured options, and functions that return a single expression. Run-time parts show as `?`.
+- Operations inside `try`, `catch`, and `finally` blocks keep their conditions and loops.
+
+### Changed
+
+- A step named with a constant, object property, or function call now shows the resolved name (`from-const`) instead of the source text (`STEP_NAME`). Names that cannot be resolved still show the source text.
+
+### Fixed
+
+- `context.map` and `context.parallel` callbacks treat their first parameter as the child context when it is untyped, so `childCtx.step(...)` inside the callback is detected.
+
 ## [0.15.0] - 2026-11-26
 
 ### Added

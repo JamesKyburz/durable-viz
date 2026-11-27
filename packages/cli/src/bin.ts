@@ -439,13 +439,14 @@ const program = new Command()
   .argument('<file>', 'Path to a file containing a durable function handler')
   .option('-d, --direction <dir>', 'Graph direction: TD (top-down) or LR (left-right)', 'TD')
   .option('-n, --name <name>', 'Override the workflow name')
+  .option('--tsconfig <path>', 'tsconfig.json used to resolve TypeScript imports (defaults to the nearest one)')
   .option('--json', 'Output the raw workflow graph as JSON instead of Mermaid')
   .option('-o, --open', 'Open the diagram in your browser')
-  .action((file: string, options: { direction: string; name?: string; json?: boolean; open?: boolean }) => {
+  .action((file: string, options: { direction: string; name?: string; tsconfig?: string; json?: boolean; open?: boolean }) => {
     const filePath = resolve(file)
 
     try {
-      const graph = parseFile(filePath, { name: options.name })
+      const graph = parseFile(filePath, { name: options.name, tsconfig: options.tsconfig })
 
       if (options.json) {
         console.log(JSON.stringify(graph, null, 2))
