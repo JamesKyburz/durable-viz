@@ -323,3 +323,80 @@ describe('renderMermaid MicroVM operations', () => {
     assert.ok(card.split('\n').some((l) => /^\s+class \S+ dv-microvm$/.test(l)))
   })
 })
+
+describe('renderMermaid nested containers', () => {
+  const graphOf = (nodes: WorkflowNode[]): WorkflowGraph => {
+    const allNodes: WorkflowNode[] = [
+      { id: 'node_start', kind: 'start', label: 'Start' },
+      ...nodes,
+      { id: 'node_end', kind: 'end', label: 'End' },
+    ]
+    return { name: 'nested', nodes: allNodes, edges: buildEdges(allNodes) }
+  }
+
+  const mapOf = (id: string, nodes: WorkflowNode[]): WorkflowNode => ({
+    id,
+    kind: 'map',
+    label: 'each-order',
+    branches: [{ name: 'item', dynamic: true, nodes }],
+  })
+
+  it('should declare the branch nodes of a map inside a child context', () => {
+    const output = renderMermaid(graphOf([
+      {
+        id: 'child_1',
+        kind: 'runInChildContext',
+        label: 'orders',
+        children: [
+          { id: 'step_2', kind: 'step', label: 'load' },
+          mapOf('map_3', [
+            { id: 'step_4', kind: 'step', label: 'fetch' },
+            { id: 'step_5', kind: 'step', label: 'save' },
+          ]),
+        ],
+      },
+    ]))
+    const lines = output.split('\n').map((line) => line.trim())
+
+    assert.ok(lines.includes('step_4[fetch]'), 'nested map branch node should be declared')
+    assert.ok(lines.includes('step_5[save]'), 'nested map branch node should be declared')
+    assert.ok(lines.includes('subgraph sub_map_3[" "]'), 'nested map should get its own subgraph')
+    assert.ok(lines.includes('style step_4 fill:#4a8c72,stroke:#3d7360,color:#e0efe8'), 'nested branch node should be styled')
+    const opened = lines.filter((line) => line.startsWith('subgraph ')).length
+    assert.equal(lines.filter((line) => line === 'end').length, opened, 'every subgraph should close')
+  })
+
+  it('should declare a child context nested inside another child context', () => {
+    const output = renderMermaid(graphOf([
+      {
+        id: 'child_1',
+        kind: 'runInChildContext',
+        label: 'outer',
+        children: [
+          {
+            id: 'child_2',
+            kind: 'runInChildContext',
+            label: 'inner',
+            children: [{ id: 'step_3', kind: 'step', label: 'work' }],
+          },
+        ],
+      },
+    ]))
+    const lines = output.split('\n').map((line) => line.trim())
+
+    assert.ok(lines.includes('subgraph sub_child_2[" "]'))
+    assert.ok(lines.includes('step_3[work]'))
+  })
+
+  it('should escape braces in the annotation of an unquoted map label', () => {
+    const output = renderMermaid(graphOf([
+      { ...mapOf('map_1', [{ id: 'step_2', kind: 'step', label: 'fetch' }]), completionConfig: 'completionConfig: { toleratedFailureCount: items.length }', maxConcurrency: 5 },
+    ]))
+    const hub = output.split('\n').find((line) => line.trim().startsWith('map_1'))!
+
+    assert.ok(hub.includes('toleratedFailureCount: items.length'))
+    assert.ok(hub.includes('concurrency 5'))
+    const label = hub.trim().replace(/^map_1\{\{/, '').replace(/\}\}$/, '')
+    assert.ok(!/[{}]/.test(label), `annotation braces should be escaped: ${hub}`)
+  })
+})

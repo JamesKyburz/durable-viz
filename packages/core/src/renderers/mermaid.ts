@@ -49,7 +49,8 @@ function wrapLabel(text: string, maxLineLength = 24): string {
   return lines.join('<br>')
 }
 
-function buildAnnotation(node: WorkflowNode): string {
+/** Annotation lines appended to a label; `escape` must match the label's quoting. */
+function buildAnnotation(node: WorkflowNode, escape: (text: string) => string = escQuoted): string {
   const parts: string[] = []
   if (node.nestingType === 'FLAT') parts.push('flat')
   if (node.completionConfig) parts.push(node.completionConfig)
@@ -58,7 +59,7 @@ function buildAnnotation(node: WorkflowNode): string {
   if (node.subType) parts.push(`subtype ${node.subType}`)
   if (node.maxConcurrency != null) parts.push(`concurrency ${node.maxConcurrency}`)
   if (parts.length === 0) return ''
-  return '<br>' + parts.join('<br>')
+  return '<br>' + parts.map(escape).join('<br>')
 }
 
 function buildCardMeta(node: WorkflowNode): string {
@@ -87,7 +88,7 @@ function shapeForKind(node: WorkflowNode): string {
     : node.kind === 'condition'
       ? escQuoted(node.label)
       : esc(node.label)
-  const label = (quoted ? `"${text}${buildAnnotation(node)}"` : text + buildAnnotation(node))
+  const label = quoted ? `"${text}${buildAnnotation(node)}"` : text + buildAnnotation(node, esc)
   switch (node.kind) {
     case 'start':
     case 'end':
@@ -207,50 +208,49 @@ export function renderMermaid(graph: WorkflowGraph, options?: MermaidOptions): s
   // open loop subgraph ends so nested loops close in the right order.
   const openLoops: { subId: string; endIndex: number }[] = []
 
-  // Emit node definitions, using subgraphs for parallel/map branches and loop bodies
-  graph.nodes.forEach((node, index) => {
+  // Emits a node with any branches or children it contains, at any depth, so
+  // a map inside a child context still declares its branch nodes.
+  const emitContained = (node: WorkflowNode, indent: string): void => {
     allNodes.push(node)
-
     const hasBranches = (node.kind === 'parallel' || node.kind === 'map') && node.branches?.length
-    const hasChildren = node.children?.length
+    const subId = `sub_${node.id}`
 
     if (hasBranches) {
-      // Emit the parallel/map hub node outside the subgraph
-      lines.push(`  ${node.id}${shape(node)}`)
-
-      // Emit branch nodes inside a subgraph
-      const subId = `sub_${node.id}`
-      lines.push(`  subgraph ${subId}[" "]`)
-
+      // The parallel/map hub sits outside the subgraph that holds its branches
+      lines.push(`${indent}${node.id}${shape(node)}`)
+      lines.push(`${indent}subgraph ${subId}[" "]`)
       for (const branch of node.branches!) {
-        for (const bNode of branch.nodes) {
-          allNodes.push(bNode)
-          lines.push(`    ${bNode.id}${shape(bNode)}`)
-        }
+        for (const bNode of branch.nodes) emitContained(bNode, `${indent}  `)
       }
-
-      lines.push('  end')
-      // Style the subgraph container
+      lines.push(`${indent}end`)
       if (!card) lines.push(subgraphStyle(subId))
-    } else if (hasChildren) {
-      const subId = `sub_${node.id}`
-      lines.push(`  subgraph ${subId}[" "]`)
-      lines.push(`    ${node.id}${shape(node)}`)
-      lines.push(`    ${node.id} -.-> ${node.children![0].id}`)
-      for (const child of node.children!) {
-        allNodes.push(child)
-        lines.push(`    ${child.id}${shape(child)}`)
-      }
+    } else if (node.children?.length) {
+      lines.push(`${indent}subgraph ${subId}[" "]`)
+      lines.push(`${indent}  ${node.id}${shape(node)}`)
+      lines.push(`${indent}  ${node.id} -.-> ${node.children[0].id}`)
+      for (const child of node.children) emitContained(child, `${indent}  `)
       const childExits = new Map<string, string[]>()
-      for (const child of node.children!) childExits.set(child.id, exitIds(child))
-      for (const edge of buildEdges(node.children!)) {
+      for (const child of node.children) childExits.set(child.id, exitIds(child))
+      for (const edge of buildEdges(node.children)) {
         for (const from of childExits.get(edge.from) ?? [edge.from]) {
-          lines.push(`  ${renderEdge({ ...edge, from })}`)
+          lines.push(`${indent}${renderEdge({ ...edge, from })}`)
         }
       }
-      lines.push('  end')
+      lines.push(`${indent}end`)
       if (!card) lines.push(subgraphStyle(subId))
+    } else {
+      lines.push(`${indent}${node.id}${shape(node)}`)
+    }
+  }
+
+  // Emit node definitions, using subgraphs for parallel/map branches and loop bodies
+  graph.nodes.forEach((node, index) => {
+    const hasBranches = (node.kind === 'parallel' || node.kind === 'map') && node.branches?.length
+
+    if (hasBranches || node.children?.length) {
+      emitContained(node, '  ')
     } else if (node.kind === 'loop') {
+      allNodes.push(node)
       // The loop header sits outside the subgraph, like a parallel hub
       lines.push(`  ${node.id}${shape(node)}`)
       const bodyEnd = Math.min(index + Math.max(node.bodyCount ?? 1, 1), graph.nodes.length - 1)
@@ -258,6 +258,7 @@ export function renderMermaid(graph: WorkflowGraph, options?: MermaidOptions): s
       lines.push(`  subgraph ${subId}[" "]`)
       openLoops.push({ subId, endIndex: bodyEnd })
     } else {
+      allNodes.push(node)
       lines.push(`  ${node.id}${shape(node)}`)
     }
 
